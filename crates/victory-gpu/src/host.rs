@@ -7658,9 +7658,19 @@ fn hdr_space(format: DXGI_FORMAT) -> Option<DXGI_COLOR_SPACE_TYPE> {
     }
 }
 
+/// Whether the swap chain was last set to present HDR ([`set_hdr_space`]).
+static HDR_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the swap chain presents in HDR: [`hdr`], and the last
+/// [`set_hdr_space`] could set its colour space.
+pub(crate) fn hdr_shown() -> bool {
+    HDR_SHOWN.load(Ordering::Relaxed)
+}
+
 /// With [`hdr`]: the swap chain told its colour space and the display's
 /// luminance, for buffers of `format`. Says what it did.
 fn set_hdr_space(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
+    HDR_SHOWN.store(false, Ordering::Relaxed);
     if !hdr() {
         return;
     }
@@ -7679,7 +7689,7 @@ fn set_hdr_space(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
                 space = space.0,
                 support,
                 "HDR: the swap chain cannot present this colour space (it needs an HDR-capable \
-                 surface, e.g. gamescope --hdr-enabled): presented as SDR"
+                 surface, e.g. gamescope --hdr-enabled): presented as SDR (two planes: tone mapped)"
             );
             return;
         }
@@ -7708,6 +7718,7 @@ fn set_hdr_space(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
             );
             let _ = four.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes));
         }
+        HDR_SHOWN.store(true, Ordering::Relaxed);
         tracing::info!(
             space = space.0,
             format = format.0,
@@ -8245,8 +8256,49 @@ impl Host {
                 crate::compose::view(&over_desc)?,
             ))
         });
+        // With HDR on and a plane in HDR10, the planes are blended in nits
+        // into an HDR10 swap chain: the HDR10 one is the scene, the other
+        // goes over it (`swapped`: the title lists the scene second).
+        let hdr_planes = planes.filter(|_| hdr()).and_then(|_| {
+            let spaces = crate::queue::spaces();
+            let swapped = crate::compose::hdr_order(spaces)?;
+            let space = |s: Option<u32>| s.unwrap_or(0);
+            let (scene, over) = if swapped {
+                (spaces[1], spaces[0])
+            } else {
+                (spaces[0], spaces[1])
+            };
+            Some((
+                swapped,
+                crate::compose::HdrPlanes {
+                    scene_space: space(scene),
+                    over_space: space(over),
+                    sdr_white_nits: crate::compose::sdr_white_nits(),
+                    out_sdr: false,
+                },
+            ))
+        });
+        if let Some((swapped, how)) = hdr_planes {
+            static SAID: std::sync::Mutex<Option<(bool, crate::compose::HdrPlanes)>> =
+                std::sync::Mutex::new(None);
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            if *said != Some((swapped, how)) {
+                *said = Some((swapped, how));
+                tracing::info!(
+                    scene_plane = if swapped { 1 } else { 0 },
+                    scene_space = how.scene_space,
+                    over_space = how.over_space,
+                    sdr_white_nits = how.sdr_white_nits,
+                    "HDR: the planes are blended in nits into HDR10, the interface over the scene"
+                );
+            }
+        }
         let format = if planes.is_some() {
-            DXGI_FORMAT_R8G8B8A8_UNORM
+            if hdr_planes.is_some() {
+                DXGI_FORMAT_R10G10B10A2_UNORM
+            } else {
+                DXGI_FORMAT_R8G8B8A8_UNORM
+            }
         } else {
             let Some(format) = swap_format(desc.Format) else {
                 tracing::warn!(format = desc.Format.0, "cannot present this format");
@@ -8376,6 +8428,13 @@ impl Host {
             }
         }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
+        {
+            let mut shot = vec![(texture, state)];
+            if let Some((over, over_state, ..)) = planes {
+                shot.push((over, over_state));
+            }
+            crate::bench::plane_shot(self, frame, &shot);
+        }
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -8449,8 +8508,10 @@ impl Host {
             });
             // The proxy composes the interface over real and generated frames
             // alike, so it is not interpolated with the scene.
+            // In HDR the planes are blended here, in nits: the proxy is
+            // given the whole frame.
             let ui = planes
-                .filter(|_| generated)
+                .filter(|_| generated && hdr_planes.is_none())
                 .and_then(|(over, over_state, ..)| {
                     copy.keep(over);
                     p.framegen.as_mut()?.ui_plane(
@@ -8494,15 +8555,42 @@ impl Host {
                     ));
                     list.ResourceBarrier(&pre);
                     let compose_slot = slot.map_or(0, |i| i + 1);
-                    if let Err(err) = composer.record(
-                        self,
-                        compose_slot,
-                        list,
-                        [(texture, base_fmt), (over, over_fmt)],
-                        &back,
-                        (back_width, back_height),
-                        frame_rect,
-                    ) {
+                    let recorded = match hdr_planes {
+                        Some((swapped, how)) => {
+                            let (first, second) = ((texture, base_fmt), (over, over_fmt));
+                            let planes = if swapped {
+                                [second, first]
+                            } else {
+                                [first, second]
+                            };
+                            // A swap chain that cannot show HDR10 is
+                            // given the blend tone mapped to sRGB.
+                            let how = crate::compose::HdrPlanes {
+                                out_sdr: !hdr_shown(),
+                                ..how
+                            };
+                            composer.record_hdr(
+                                self,
+                                compose_slot,
+                                list,
+                                planes,
+                                how,
+                                &back,
+                                (back_width, back_height),
+                                frame_rect,
+                            )
+                        }
+                        None => composer.record(
+                            self,
+                            compose_slot,
+                            list,
+                            [(texture, base_fmt), (over, over_fmt)],
+                            &back,
+                            (back_width, back_height),
+                            frame_rect,
+                        ),
+                    };
+                    if let Err(err) = recorded {
                         copy.close();
                         drop(back);
                         drop(presenter);
