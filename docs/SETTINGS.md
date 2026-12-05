@@ -22,6 +22,12 @@ choices or the accepted range.
 | `VICTORY_HDR_NITS` | `1000` | 400, 600, 800, 1000, 1500, 2000 | Display peak brightness told to the game, for its HDR tone mapping |
 | `VICTORY_HDR_UI_NITS` | `203` | 100, 150, 203, 250, 300, 400 | With `VICTORY_HDR=1`: brightness in nits of the interface's white (menus, HUD) |
 
+With direct frame generation, the performance panel displays `real>presented FPS`:
+for example, `25.0>50.0 FPS` means 25 successful real presents per second and
+50 successful presents including generated frames. This is a submission rate,
+not a display scanout or input-latency measurement. The frame-time graph and
+1% low continue to describe real frames.
+
 ### Upscaling and frame generation
 
 | Setting | Default | Values | Effect |
