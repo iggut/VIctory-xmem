@@ -1150,7 +1150,16 @@ fn returned(
         }
     }
     if touched {
-        let origin = paged.note[index].load(Ordering::Relaxed) & ORIGIN;
+        // #303 changed `returned` to take `(pool, page)` instead of `&Paged`;
+        // keep main's BACK_FROM telemetry by resolving the page through POOLS.
+        let origin = POOLS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(page.0)
+            .and_then(Option::as_ref)
+            .filter(|paged| page.1 < paged.note.len())
+            .map(|paged| paged.note[page.1].load(Ordering::Relaxed) & ORIGIN)
+            .unwrap_or(0);
         BACK_FROM[origin as usize].fetch_add(1, Ordering::Relaxed);
     }
 }
